@@ -1,5 +1,5 @@
 from applib.code_guidance import add_guidance_to_claim_adjustments
-from applib.config import config
+from applib.config import config as secret_config
 from applib.graph.structured_outputs import SmsIntentClassification, WebIntentClassification
 from applib.graph.guardrails import get_guardrail_graph, GuardrailState
 from applib.graph.tools import create_get_payment_link_tool
@@ -13,7 +13,9 @@ from applib.types import Channel, SmsIntent, WebIntent
 from functools import partial
 from langchain_aws import ChatBedrockConverse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
+from typing_extensions import NotRequired, TypedDict
 import logging
 import uuid
 
@@ -52,10 +54,10 @@ async def channel_router(state: State) -> Channel:
 #         return "sms_post_validate" if state["channel"] == Channel.SMS else "web_post_validate"
 #     return "sms_message_post_script_respond" if state["channel"] == Channel.SMS else "web_message_post_script_respond"
 
-async def sms_intent_router(state: State) -> SmsIntent:
+async def sms_intent_router(state: State, config: RunnableConfig) -> SmsIntent:
     try:
         llm = (
-            get_bedrock_converse_model(model_id=config.BEDROCK_MODEL_ID_SMS_ROUTER)
+            get_bedrock_converse_model(model_id=secret_config.BEDROCK_MODEL_ID_SMS_ROUTER)
             .with_structured_output(SmsIntentClassification)
         )
 
@@ -69,7 +71,7 @@ async def sms_intent_router(state: State) -> SmsIntent:
             *_messages_safe_for_bedrock(state['messages'][-3:]),
         ]
 
-        response: SmsIntentClassification = await llm.ainvoke(messages)
+        response: SmsIntentClassification = await llm.ainvoke(messages, config=config)
         return SmsIntent(response.intent)
 
     except Exception as e:
@@ -77,10 +79,10 @@ async def sms_intent_router(state: State) -> SmsIntent:
         return SmsIntent.OUT_OF_SCOPE
 
 
-async def web_intent_router(state: State) -> WebIntent:
+async def web_intent_router(state: State, config: RunnableConfig) -> WebIntent:
     try:
         llm = (
-            get_bedrock_converse_model(model_id=config.BEDROCK_MODEL_ID_WEB_ROUTER)
+            get_bedrock_converse_model(model_id=secret_config.BEDROCK_MODEL_ID_WEB_ROUTER)
             .with_structured_output(WebIntentClassification)
         )
         system_content = [
@@ -93,7 +95,7 @@ async def web_intent_router(state: State) -> WebIntent:
             *_messages_safe_for_bedrock(state['messages'][-3:]),
         ]
 
-        response: WebIntentClassification = await llm.ainvoke(messages)
+        response: WebIntentClassification = await llm.ainvoke(messages, config=config)
         return WebIntent(response.intent)
 
     except Exception as e:
@@ -161,14 +163,19 @@ def _wrap_ai_message(response: AIMessage) -> AIMessage:
     )
 
 
-async def _invoke_llm_with_tool_handling(llm, messages: list, tool) -> tuple[AIMessage, list]:
+async def _invoke_llm_with_tool_handling(
+    llm, messages: list, tool, *, config: RunnableConfig | None = None
+) -> tuple[AIMessage, list]:
     """Invoke the LLM; if it returns tool_calls, run the tool and re-invoke until we get a final reply.
 
     Returns (final_response, messages_to_append). messages_to_append always includes the full chain
     (every AIMessage with tool_calls, their ToolMessages, and the final AIMessage) so that Bedrock
     never sees tool_use without an immediate tool_result in the next message.
+
+    Pass config so that callbacks (e.g. LLMAnnotationCallbackHandler) receive on_llm_end.
     """
-    response = await llm.ainvoke(messages)
+    invoke_kw = {"config": config} if config is not None else {}
+    response = await llm.ainvoke(messages, **invoke_kw)
     messages_to_append: list = []
     while getattr(response, "tool_calls", None):
         messages_to_append.append(_wrap_ai_message(response))
@@ -178,16 +185,16 @@ async def _invoke_llm_with_tool_handling(llm, messages: list, tool) -> tuple[AIM
             messages_to_append.append(
                 ToolMessage(content=str(result), tool_call_id=tc["id"])
             )
-        response = await llm.ainvoke(messages + messages_to_append)
+        response = await llm.ainvoke(messages + messages_to_append, **invoke_kw)
     messages_to_append.append(_wrap_ai_message(response))
     return response, messages_to_append
 
 
-async def sms_respond(state: State) -> dict:
+async def sms_respond(state: State, config: RunnableConfig) -> dict:
     try:
         get_payment_link_tool = create_get_payment_link_tool(state)
         llm = (
-            get_bedrock_converse_model(model_id=config.BEDROCK_MODEL_ID_SMS_RESPOND)
+            get_bedrock_converse_model(model_id=secret_config.BEDROCK_MODEL_ID_SMS_RESPOND)
             .bind_tools([get_payment_link_tool])
         )
 
@@ -202,7 +209,7 @@ async def sms_respond(state: State) -> dict:
             ]
 
         response, messages_to_append = await _invoke_llm_with_tool_handling(
-            llm, messages, get_payment_link_tool
+            llm, messages, get_payment_link_tool, config=config
         )
         return {"messages": messages_to_append}
 
@@ -215,12 +222,11 @@ async def sms_respond(state: State) -> dict:
 
 
 
-async def web_respond(state: State) -> dict:
-
+async def web_respond(state: State, config: RunnableConfig) -> dict:
     try:
         get_payment_link_tool = create_get_payment_link_tool(state)
         llm = (
-            get_bedrock_converse_model(model_id=config.BEDROCK_MODEL_ID_WEB_RESPOND)
+            get_bedrock_converse_model(model_id=secret_config.BEDROCK_MODEL_ID_WEB_RESPOND)
             .bind_tools([get_payment_link_tool])
         )
 
@@ -254,7 +260,7 @@ async def web_respond(state: State) -> dict:
         ]
 
         response, messages_to_append = await _invoke_llm_with_tool_handling(
-            llm, messages, get_payment_link_tool
+            llm, messages, get_payment_link_tool, config=config
         )
         return {"messages": messages_to_append}
 
@@ -295,12 +301,14 @@ def _out_of_scope_fallback_for_channel(channel: Channel) -> str:
 #         recursion_limit = (config.MAXIMUM_GUARDRAIL_REWRITES * 2) + 10
 
 #         # CRITICAL: The guardrail subgraph also has a checkpointer, so it needs the same config structure
-#         # with 'configurable.thread_id'. We construct this from the state's thread_id.
+#         # with 'configurable.thread_id'. Merge in parent config (e.g. callbacks) so guardrail LLM runs
+#         # are traced and their parent runs added to the annotation queue.
 #         guardrail_config = {
+#             **config,
 #             'configurable': {'thread_id': state['thread_id']},
 #             'recursion_limit': recursion_limit,
 #         }
-
+#
 #         result = await guardrail_graph.ainvoke(guardrail_state, config=guardrail_config)
 #         validated_response = result.get("validated_response", "")
 #         return {
@@ -381,6 +389,47 @@ async def web_escalation_request_respond(state: State) -> dict:
 web_out_of_scope_respond = partial(_static_respond, static_message=static_messages.out_of_scope.web)
 
 web_message_post_script_respond = partial(_static_respond, static_message=static_messages.message_post_script.web)
+
+
+# --- Thread summary (for POST /thread/summarize); same input/output structure as other nodes for annotation queue ---
+
+class ThreadSummaryState(TypedDict):
+    """State for thread-summarize graph. Same pattern as State: input has messages, output has summary (node return value)."""
+    messages: list
+    summary: NotRequired[str]
+
+
+async def thread_summarize_node(
+    state: ThreadSummaryState,
+    config: RunnableConfig,
+) -> dict:
+    """Single node for thread-summary graph. Input: state with messages. Output: dict with summary (same structure as other LLM nodes)."""
+    messages = state["messages"]
+    llm = get_bedrock_converse_model(model_id=secret_config.BEDROCK_MODEL_ID_THREAD_SUMMARIZE)
+    response = await llm.ainvoke(messages, config=config)
+    return {"summary": message_content_str(response)}
+
+
+def get_thread_summarize_graph_builder() -> StateGraph:
+    """Graph with one node for thread summarization. Invoke with config that includes callbacks so the run is added to the annotation queue with same input/output shape as other nodes."""
+    builder = StateGraph(ThreadSummaryState)
+    builder.add_node("summarize", thread_summarize_node)
+    builder.add_edge(START, "summarize")
+    builder.add_edge("summarize", END)
+    return builder
+
+
+def get_thread_summarize_graph():
+    """Compiled thread-summarize graph. Call ainvoke(state, config=config) with config that includes callbacks so the run appears in the annotation queue."""
+    return get_thread_summarize_graph_builder().compile()
+
+
+async def run_thread_summarize(messages: list, config: RunnableConfig) -> str:
+    """Run thread-summarize graph. Caller may pass empty config; POST /thread/summarize does not use the annotation queue."""
+    graph = get_thread_summarize_graph()
+    state = {"messages": messages}
+    result = await graph.ainvoke(state, config=config)
+    return result.get("summary", "")
 
 
 def get_graph_builder() -> StateGraph:

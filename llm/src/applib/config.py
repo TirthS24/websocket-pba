@@ -36,6 +36,7 @@ class DevSettings(AppSettings):
     LANGSMITH_PROJECT: str
     LANGSMITH_TRACING: str
     LANGSMITH_ENDPOINT: str
+    LANGSMITH_ANNOTATION_QUEUE_ID: str
 
 class ProdSettings(AppSettings):
     PSQL_BOT_USERNAME: str                        # SECRET
@@ -67,6 +68,7 @@ class ProdSettings(AppSettings):
     LANGSMITH_PROJECT: str
     LANGSMITH_TRACING: str
     LANGSMITH_ENDPOINT: str
+    LANGSMITH_ANNOTATION_QUEUE_ID: str
 
     # AWS_BEDROCK_REGION SET AUTOMATICALLY BY AWS IN PROD
 

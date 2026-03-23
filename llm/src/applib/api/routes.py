@@ -1,5 +1,6 @@
 from applib.config import config
 from applib.graph.graph_manager import get_graph
+from applib.graph.nodes import run_thread_summarize
 from applib.llms import get_bedrock_converse_model
 from applib.models.api import ChatRequest, EndEvent, ErrorEvent, EscalationEvent, HumanConversation, SummarizeRequest, ThreadHistoryRequest, TokenEvent, SessionConnectRequest, SmsChatRequest, Channel
 from applib.prompts.templates import JinjaEnvironments
@@ -12,7 +13,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage, AIMessage
 from types import SimpleNamespace
 from typing import AsyncGenerator, Any
-from applib.graph.tracing import traceable, traced_astream_events, traced_ainvoke
+from applib.graph.tracing import (
+    schedule_langgraph_respond_node_for_annotation_queue,
+    traceable,
+    traced_astream_events,
+)
 import hashlib
 import json
 import uuid
@@ -92,7 +97,7 @@ async def generate_stream(request: ChatRequest) -> AsyncGenerator:
         2. token - streamed response content
         3. end - signals completion"""
 
-    graph_config = {'configurable': {'thread_id': request.thread_id}}
+    graph_config = {"configurable": {"thread_id": request.thread_id}}
     input_state = create_state_from_chat_request(request)
 
     escalation_detected: bool = False
@@ -101,6 +106,9 @@ async def generate_stream(request: ChatRequest) -> AsyncGenerator:
         graph = await get_graph()
 
         async for event in traced_astream_events(graph, input_state, graph_config, version="v2"):
+            schedule_langgraph_respond_node_for_annotation_queue(
+                config.LANGSMITH_ANNOTATION_QUEUE_ID, event
+            )
 
             event_type = event.get('event')
             node_name = event.get('name')
@@ -220,6 +228,9 @@ async def generate_stream_events(request: ChatRequest) -> AsyncGenerator[dict[st
     try:
         graph = await get_graph()
         async for event in traced_astream_events(graph, input_state, graph_config, version="v2"):
+            schedule_langgraph_respond_node_for_annotation_queue(
+                config.LANGSMITH_ANNOTATION_QUEUE_ID, event
+            )
             event_type = event.get("event")
             node_name = event.get("name")
 
@@ -323,6 +334,9 @@ async def chat_sms_invoke(request: SmsChatRequest) -> str:
     try:
         graph = await get_graph()
         async for event in traced_astream_events(graph, input_state, graph_config, version="v2"):
+            schedule_langgraph_respond_node_for_annotation_queue(
+                config.LANGSMITH_ANNOTATION_QUEUE_ID, event
+            )
             event_type = event.get("event")
             node_name = event.get("name")
             metadata = event.get("metadata", {})
@@ -369,8 +383,11 @@ async def chat_sms_invoke(request: SmsChatRequest) -> str:
 
 
 async def summarize_thread(thread_id: str, human_messages: list[HumanConversation] | None = None) -> str:
-    """Generate thread summary from message history and optional patient–operator messages."""
-    llm = get_bedrock_converse_model(model_id=config.BEDROCK_MODEL_ID_THREAD_SUMMARIZE)
+    """Generate thread summary from message history and optional patient–operator messages.
+
+    Does not attach annotation-queue callbacks so summarization stays out of the client review queue;
+    LangSmith tracing still applies when LANGSMITH_TRACING is enabled.
+    """
     jinja_env = JinjaEnvironments.thread
     template = jinja_env.get_template("chat_history.jinja")
     message_history_with_ids = await get_message_history(thread_id)
@@ -389,9 +406,7 @@ async def summarize_thread(thread_id: str, human_messages: list[HumanConversatio
         HumanMessage(rendered_conversation),
     ]
 
-    response = await traced_ainvoke(llm, messages)
-    # Bedrock can return content as list of blocks (reasoning_content + text); return plain text only.
-    return message_content_str(response)
+    return await run_thread_summarize(messages, config={})
 
 @router.post("/thread/connect", response_class=JSONResponse)
 async def session_connect(request: SessionConnectRequest) -> dict:
