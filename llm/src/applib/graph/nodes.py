@@ -52,7 +52,8 @@ async def channel_router(state: State) -> Channel:
 #     """Route after respond node: run guardrail (post_validate) only if response was AI-generated."""
 #     if state.get("pending_ai_message") is not None:
 #         return "sms_post_validate" if state["channel"] == Channel.SMS else "web_post_validate"
-#     return "sms_message_post_script_respond" if state["channel"] == Channel.SMS else "web_message_post_script_respond"
+#     # SMS may append post_script; web has no post_script node (finish after append or validate).
+#     return "sms_message_post_script_respond" if state["channel"] == Channel.SMS else "web_append_ai_no_guardrail"
 
 async def sms_intent_router(state: State, config: RunnableConfig) -> SmsIntent:
     try:
@@ -377,18 +378,29 @@ async def sms_message_post_script_respond(state: State) -> dict:
     )
     return await _static_respond(state, static_message)
 
+# Fallback when no invoice/practice for escalation "outside hours" message
+_DEFAULT_CUSTOMER_SERVICE_HOURS = 'during business hours'
+
 async def web_escalation_request_respond(state: State) -> dict:
-    # TODO: WHAT IF NO INVOICE?
-    static_message = (
-        static_messages
-        .escalation_request.web
-        .format(CUSTOMER_SERVICE_HOURS=state['invoice'].practice.hours)
-    )
+    invoice = state.get('invoice')
+    practice = invoice.practice if invoice else None
+    logger.info(f"practice: {practice}")
+    logger.info(f"practice.is_within_timezone: {practice.is_within_timezone}")
+    within_timezone = bool(practice and practice.is_within_timezone)
+
+    logger.info(f"static_message: {static_messages.escalation_request.web_within_timezone}")
+    if within_timezone:
+        static_message = static_messages.escalation_request.web_within_timezone
+    else:
+        customer_service_hours = practice.hours if practice else _DEFAULT_CUSTOMER_SERVICE_HOURS
+        static_message = (
+            static_messages.escalation_request.web.format(
+                CUSTOMER_SERVICE_HOURS=customer_service_hours
+            )
+        )
     return await _static_respond(state, static_message)
 
 web_out_of_scope_respond = partial(_static_respond, static_message=static_messages.out_of_scope.web)
-
-web_message_post_script_respond = partial(_static_respond, static_message=static_messages.message_post_script.web)
 
 
 # --- Thread summary (for POST /thread/summarize); same input/output structure as other nodes for annotation queue ---
@@ -458,7 +470,6 @@ def get_graph_builder() -> StateGraph:
     builder.add_node('sms_out_of_scope_respond', sms_out_of_scope_respond)
     builder.add_node('web_out_of_scope_respond', web_out_of_scope_respond)
     builder.add_node('sms_message_post_script_respond', sms_message_post_script_respond)
-    builder.add_node('web_message_post_script_respond', web_message_post_script_respond)
 
     ### EDGES ###
 
@@ -519,15 +530,14 @@ def get_graph_builder() -> StateGraph:
     #     _should_run_guardrail,
     #     {
     #         'web_post_validate': 'web_post_validate',
-    #         'web_message_post_script_respond': 'web_append_ai_no_guardrail',
+    #         'web_append_ai_no_guardrail': 'web_append_ai_no_guardrail',
     #     },
     # )
-    # builder.add_edge('web_post_validate', 'web_message_post_script_respond')
-    # builder.add_edge('web_append_ai_no_guardrail', 'web_message_post_script_respond')
+    # builder.add_edge('web_post_validate', END)
+    # builder.add_edge('web_append_ai_no_guardrail', END)
 
     builder.add_edge('web_respond', END)
     builder.add_edge('web_escalation_request_respond', END)
     builder.add_edge('web_out_of_scope_respond', END)
-    builder.add_edge('web_message_post_script_respond', END)
 
     return builder

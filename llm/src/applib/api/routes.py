@@ -74,10 +74,8 @@ def create_state_from_sms_request(request: SmsChatRequest) -> State:
     return state
 
 
-def get_message_post_script_for_channel(channel: Channel, webapp_link: str = "") -> str:
-    """Return the message_post_script static text for the given channel (from static_messages)."""
-    if channel == Channel.WEB:
-        return static_messages.message_post_script.web
+def get_message_post_script_for_sms(webapp_link: str = "") -> str:
+    """Return the SMS message_post_script static text (from static_messages)."""
     text = static_messages.message_post_script.sms
     if "{LINK_TO_WEBAPP}" in text and webapp_link:
         text = text.replace("{LINK_TO_WEBAPP}", webapp_link)
@@ -139,7 +137,7 @@ async def generate_stream(request: ChatRequest) -> AsyncGenerator:
                 static_nodes = (
                     'sms_escalation_request_respond', 'web_escalation_request_respond',
                     'sms_out_of_scope_respond', 'web_out_of_scope_respond',
-                    'sms_message_post_script_respond', 'web_message_post_script_respond'
+                    'sms_message_post_script_respond',
                 )
                 if node_name in static_nodes:
                     output = event.get('data', {}).get('output', {})
@@ -211,10 +209,11 @@ def _extract_text_from_chunk(chunk: dict | Any) -> str:
 
 async def generate_stream_events(request: ChatRequest) -> AsyncGenerator[dict[str, Any], None]:
     """
-    Yield events for WebSocket: token (message content), optional static (post_script only for in_scope),
+    Yield events for WebSocket: token (message content), optional static (SMS in_scope post_script only),
     escalation flag (should_escalate true/false), then end.
 
-    - in_scope: token (AI + guardrail) + static (post_script) + {type: "escalation", should_escalate: false} + end
+    - in_scope SMS: token + static (post_script) + {type: "escalation", should_escalate: false} + end
+    - in_scope web: token + {type: "escalation", should_escalate: false} + end (no static post_script)
     - out_of_scope: token (out_of_scope static message) + {type: "escalation", should_escalate: false} + end (no post_script)
     - escalation: token (escalation static message) + {type: "escalation", should_escalate: true} + end (no post_script)
     """
@@ -257,9 +256,8 @@ async def generate_stream_events(request: ChatRequest) -> AsyncGenerator[dict[st
                 if text:
                     yield {"type": "token", "content": text}
 
-        if response_path == "in_scope":
-            static_text = get_message_post_script_for_channel(
-                request.channel,
+        if response_path == "in_scope" and request.channel == Channel.SMS:
+            static_text = get_message_post_script_for_sms(
                 getattr(request, "webapp_link", "") or "",
             )
             yield {"type": "static", "content": static_text}
@@ -372,9 +370,7 @@ async def chat_sms_invoke(request: SmsChatRequest) -> str:
         # sms_message_post_script_respond for in-scope, so append post_script here (not in state).
         # In order to append static post_script message in the single API response.
         if ai_response and not static_from_escalation_or_oos:
-            post_script = get_message_post_script_for_channel(
-                Channel.SMS, request.webapp_link or ""
-            )
+            post_script = get_message_post_script_for_sms(request.webapp_link or "")
             return f"{ai_response}\n\n\n\n{post_script}"
         all_parts = [ai_response, *static_parts]
         return "\n\n".join(p for p in all_parts if p)
