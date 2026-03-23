@@ -7,6 +7,7 @@ from applib.types import Channel
 from enum import Enum
 from functools import partial
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.state import CompiledStateGraph
@@ -65,9 +66,11 @@ def _all_metrics_passed_from_state(state: GuardrailState) -> bool:
     return all(state.get(key, True) for key, _ in _METRIC_LABELS)
 
 
-async def _evaluate_response(state: GuardrailState, channel_suffix: str) -> dict:
-    """Evaluate whether the assistant response is appropriate, needs change, or is acceptable."""
+async def _evaluate_response(state: GuardrailState, run_config: RunnableConfig, channel_suffix: str) -> dict:
+    """Evaluate whether the assistant response is appropriate, needs change, or is acceptable.
 
+    Pass run_config to LLM so callbacks (e.g. annotation queue) receive on_llm_end and parent run is queued.
+    """
     channel_prompts = getattr(prompts.guardrails.evaluate_response, channel_suffix)
     system_content = channel_prompts.system
     user_template = channel_prompts.user
@@ -89,7 +92,7 @@ async def _evaluate_response(state: GuardrailState, channel_suffix: str) -> dict
 
     messages = [SystemMessage(content=system_content), HumanMessage(content=user_content)]
 
-    result: GuardrailEvaluation = await llm.ainvoke(messages)
+    result: GuardrailEvaluation = await llm.ainvoke(messages, config=run_config)
 
     result_flags: GuardrailState = {k: getattr(result, k) for k, _ in _METRIC_LABELS}
     if not _all_metrics_passed_from_state(result_flags):
@@ -112,8 +115,11 @@ async def _evaluate_response(state: GuardrailState, channel_suffix: str) -> dict
 evaluate_response_sms = partial(_evaluate_response, channel_suffix="sms")
 evaluate_response_web = partial(_evaluate_response, channel_suffix="web")
 
-async def _rewrite_response(state: GuardrailState, channel_suffix: str) -> dict:
-    """Rewrite the response using the LLM; the corrected response is re-evaluated on the next loop."""
+async def _rewrite_response(state: GuardrailState, run_config: RunnableConfig, channel_suffix: str) -> dict:
+    """Rewrite the response using the LLM; the corrected response is re-evaluated on the next loop.
+
+    Pass run_config to LLM so callbacks (e.g. annotation queue) receive on_llm_end and parent run is queued.
+    """
     channel_prompts = getattr(prompts.guardrails.rewrite_response, channel_suffix)
     system_content = channel_prompts.system
 
@@ -130,7 +136,7 @@ async def _rewrite_response(state: GuardrailState, channel_suffix: str) -> dict:
     )
     llm = get_bedrock_converse_model(model_id=model_id)
     messages = [SystemMessage(content=system_content), HumanMessage(content=user_content)]
-    response = await llm.ainvoke(messages)
+    response = await llm.ainvoke(messages, config=run_config)
     rewritten = message_content_str(response, list_separator="")
     if rewritten:
         logger.info(
