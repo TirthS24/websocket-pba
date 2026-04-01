@@ -9,7 +9,8 @@ Future evals: When adding datasets, pass run_tree or config to LangSmith client
 
 Annotation queue (chat respond nodes):
   For streaming chat (SSE / WebSocket / SMS), runs are added from astream_events v2
-  ``on_chain_end`` for LangGraph nodes ``web_respond`` and ``sms_respond`` only
+  ``on_chain_end`` for LangGraph nodes ``web_respond``, ``sms_respond``,
+  ``web_out_of_scope_respond``, and ``sms_out_of_scope_respond`` only
   (see schedule_langgraph_respond_node_for_annotation_queue). That queues the graph
   node run so reviewers see state-shaped input/output, not RunnableSequence children.
   Summarization and other LLM steps are not enqueued from the API layer.
@@ -194,8 +195,9 @@ class AsyncLLMAnnotationCallbackHandler(AsyncCallbackHandler):
 def schedule_langgraph_respond_node_for_annotation_queue(queue_id: str, event: dict[str, Any]) -> None:
     """Enqueue the LangGraph *respond* node run for human review (non-blocking).
 
-    Uses astream_events v2 ``on_chain_end`` so the queued run is ``web_respond`` / ``sms_respond``
-    (state-shaped input/output), not inner RunnableSequence / LLM children. Does not await the
+    Uses astream_events v2 ``on_chain_end`` so the queued run is the graph node
+    (``web_respond``, ``sms_respond``, ``web_out_of_scope_respond``, ``sms_out_of_scope_respond``)
+    with state-shaped input/output, not inner RunnableSequence / LLM children. Does not await the
     LangSmith API so streaming latency is unchanged.
 
     Call once per event inside the stream loop; no-ops unless the event is a respond node end.
@@ -205,10 +207,13 @@ def schedule_langgraph_respond_node_for_annotation_queue(queue_id: str, event: d
     metadata = event.get("metadata") or {}
     langgraph_node = metadata.get("langgraph_node")
     name = event.get("name")
-    if langgraph_node not in ("web_respond", "sms_respond") and name not in (
+    _annotation_nodes = (
         "web_respond",
         "sms_respond",
-    ):
+        "web_out_of_scope_respond",
+        "sms_out_of_scope_respond",
+    )
+    if langgraph_node not in _annotation_nodes and name not in _annotation_nodes:
         return
     run_id_raw = event.get("run_id")
     if run_id_raw is None:

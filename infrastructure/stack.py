@@ -52,6 +52,8 @@ LLM_SECRET_KEYS = {
     "BEDROCK_MODEL_ID_THREAD_SUMMARIZE",
     "BEDROCK_MODEL_ID_SMS_RESPOND",
     "BEDROCK_MODEL_ID_WEB_RESPOND",
+    "BEDROCK_MODEL_ID_SMS_OUT_OF_SCOPE",
+    "BEDROCK_MODEL_ID_WEB_OUT_OF_SCOPE",
     "AUTH_API_KEY",
     "MAXIMUM_GUARDRAIL_REWRITES",
 }
@@ -562,6 +564,8 @@ class WebSocketPbaStack(Stack):
                 "BEDROCK_MODEL_ID_THREAD_SUMMARIZE": ecs.Secret.from_secrets_manager(llm_secret, field="BEDROCK_MODEL_ID_THREAD_SUMMARIZE"),
                 "BEDROCK_MODEL_ID_SMS_RESPOND": ecs.Secret.from_secrets_manager(llm_secret, field="BEDROCK_MODEL_ID_SMS_RESPOND"),
                 "BEDROCK_MODEL_ID_WEB_RESPOND": ecs.Secret.from_secrets_manager(llm_secret, field="BEDROCK_MODEL_ID_WEB_RESPOND"),
+                "BEDROCK_MODEL_ID_SMS_OUT_OF_SCOPE": ecs.Secret.from_secrets_manager(llm_secret, field="BEDROCK_MODEL_ID_SMS_OUT_OF_SCOPE"),
+                "BEDROCK_MODEL_ID_WEB_OUT_OF_SCOPE": ecs.Secret.from_secrets_manager(llm_secret, field="BEDROCK_MODEL_ID_WEB_OUT_OF_SCOPE"),
                 "AUTH_API_KEY": ecs.Secret.from_secrets_manager(llm_secret, field="AUTH_API_KEY"),
                 "MAXIMUM_GUARDRAIL_REWRITES": ecs.Secret.from_secrets_manager(llm_secret, field="MAXIMUM_GUARDRAIL_REWRITES"),
             })

@@ -43,6 +43,29 @@ def message_content_str(message: Any, list_separator: str = " ") -> str:
     return ""
 
 
+def message_content_str_stream_chunk(message: Any, list_separator: str = " ") -> str:
+    """Extract text from an AIMessageChunk during live streaming without stripping the result.
+
+    ``message_content_str`` applies ``strip()``, which removes leading spaces on incremental
+    deltas (e.g. chunk ``' world'`` becomes ``'world'``). Concatenating stripped chunks drops
+    word boundaries. Use this only for per-event stream extraction; keep using
+    ``message_content_str`` for complete messages.
+    """
+    if message is None:
+        return ""
+    content = getattr(message, "content", message)
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [text_from_content_block(b) for b in content if text_from_content_block(b)]
+        return list_separator.join(parts) if parts else ""
+    if isinstance(content, dict) and "text" in content:
+        return content.get("text") or ""
+    return ""
+
+
 def load_json(path: str | Path) -> dict:
     with open(path) as f_in:
         j = json.load(f_in)

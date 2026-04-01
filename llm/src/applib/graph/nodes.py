@@ -2,19 +2,24 @@ from applib.code_guidance import add_guidance_to_claim_adjustments
 from applib.config import config as secret_config
 from applib.graph.structured_outputs import SmsIntentClassification, WebIntentClassification
 from applib.graph.guardrails import get_guardrail_graph, GuardrailState
-from applib.graph.tools import create_get_payment_link_tool
+from applib.graph.tools import create_get_payment_link_tool, create_get_webapp_link_tool_sms
 from applib.helpers import get_utc_now, message_content_str
 from applib.llms import get_bedrock_converse_model
 from applib.prompts import prompts
 from applib.prompts.templates import JinjaEnvironments
 from applib.state import State
 from applib.textcontent import static_messages, structured_outputs
+from applib.textcontent.out_of_scope_fallback import (
+    OUT_OF_SCOPE_FALLBACK_SMS_TEMPLATE,
+    OUT_OF_SCOPE_FALLBACK_WEB,
+)
 from applib.types import Channel, SmsIntent, WebIntent
-from functools import partial
 from langchain_aws import ChatBedrockConverse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
+from collections.abc import Sequence
+from typing import Any
 from typing_extensions import NotRequired, TypedDict
 import logging
 import uuid
@@ -127,7 +132,7 @@ async def web_intent_router(state: State, config: RunnableConfig) -> WebIntent:
 #         return {"pending_ai_message": response}
 #     except Exception as e:
 #         logger.warning("SMS respond failed, falling back to out_of_scope: %s", e, exc_info=True)
-#         fallback = static_messages.out_of_scope.sms
+#         fallback = OUT_OF_SCOPE_FALLBACK_SMS_TEMPLATE.format(LINK_TO_WEBAPP=state.get("webapp_link", ""))
 #         return {
 #             "messages": [AIMessage(content=[{"type": "text", "text": fallback}])],
 #             "pending_ai_message": None,
@@ -147,7 +152,7 @@ async def web_intent_router(state: State, config: RunnableConfig) -> WebIntent:
 #         return {"pending_ai_message": response}
 #     except Exception as e:
 #         logger.warning("Web respond failed, falling back to out_of_scope: %s", e, exc_info=True)
-#         fallback = static_messages.out_of_scope.web
+#         fallback = OUT_OF_SCOPE_FALLBACK_WEB
 #         return {
 #             "messages": [AIMessage(content=[{"type": "text", "text": fallback}])],
 #             "pending_ai_message": None,
@@ -164,29 +169,116 @@ def _wrap_ai_message(response: AIMessage) -> AIMessage:
     )
 
 
-async def _invoke_llm_with_tool_handling(
-    llm, messages: list, tool, *, config: RunnableConfig | None = None
-) -> tuple[AIMessage, list]:
-    """Invoke the LLM; if it returns tool_calls, run the tool and re-invoke until we get a final reply.
+def _ensure_sms_body_includes_webapp_link(body: str, webapp_link: str) -> str:
+    """If we have a portal URL and the SMS does not contain it, append it (hard guarantee)."""
+    link = (webapp_link or "").strip()
+    if not link:
+        return body
+    if link in body:
+        return body
+    trimmed = body.strip()
+    return f"{trimmed}\n\n{link}" if trimmed else link
 
-    Returns (final_response, messages_to_append). messages_to_append always includes the full chain
-    (every AIMessage with tool_calls, their ToolMessages, and the final AIMessage) so that Bedrock
-    never sees tool_use without an immediate tool_result in the next message.
 
-    Pass config so that callbacks (e.g. LLMAnnotationCallbackHandler) receive on_llm_end.
+def _accumulated_chunk_to_ai_message(acc: Any) -> AIMessage:
+    """Turn the final merged stream chunk into an AIMessage for tool-loop checks."""
+    if acc is None:
+        return AIMessage(content="")
+    if isinstance(acc, AIMessage):
+        return acc
+    tool_calls = getattr(acc, "tool_calls", None)
+    if tool_calls == []:
+        tool_calls = None
+    return AIMessage(
+        content=getattr(acc, "content", "") or "",
+        tool_calls=tool_calls,
+        additional_kwargs=getattr(acc, "additional_kwargs", None) or {},
+        response_metadata=getattr(acc, "response_metadata", None) or {},
+    )
+
+
+async def _astream_accumulate_to_ai_message(
+    llm, messages: list, *, config: RunnableConfig | None = None
+) -> AIMessage:
+    """Stream from the chat model and merge chunks so parent graph emits on_chat_model_stream.
+
+    Using ainvoke inside LangGraph nodes buffers the full completion; many providers (e.g. Bedrock
+    Nova) then surface a single chunk to clients. astream forwards incremental tokens to callbacks.
     """
     invoke_kw = {"config": config} if config is not None else {}
-    response = await llm.ainvoke(messages, **invoke_kw)
+    acc = None
+    chunk_count = 0
+    async for chunk in llm.astream(messages, **invoke_kw):
+        chunk_count += 1
+        acc = chunk if acc is None else acc + chunk
+    if acc is None:
+        logger.warning(
+            "LLM astream produced no chunks (messages_len=%s); returning empty assistant message.",
+            len(messages),
+        )
+        return AIMessage(content="")
+    result = _accumulated_chunk_to_ai_message(acc)
+    logger.debug(
+        "LLM astream done: chunks=%s has_tool_calls=%s content_preview=%r",
+        chunk_count,
+        bool(getattr(result, "tool_calls", None)),
+        (message_content_str(result) or "")[:120],
+    )
+    return result
+
+
+async def _invoke_llm_with_tool_handling(
+    chat_model: ChatBedrockConverse,
+    messages: list,
+    tools: Any,
+    *,
+    config: RunnableConfig | None = None,
+    first_turn_tool_choice: str | None = None,
+) -> tuple[AIMessage, list]:
+    """Stream-invoke the LLM; if it returns tool_calls, run matching tool(s) and re-invoke until done.
+
+    Pass an **unbound** ``ChatBedrockConverse``; tools are bound here. ``first_turn_tool_choice`` (e.g.
+    ``\"any\"``) applies only to the first model call so Bedrock must use a tool once, then defaults
+    to auto for follow-up turns.
+
+    Uses astream so graph.astream_events surfaces on_chat_model_stream for SSE/WS.
+    """
+    if isinstance(tools, Sequence) and not isinstance(tools, (str, bytes)):
+        tool_list = list(tools)
+    else:
+        tool_list = [tools]
+    tool_by_name = {t.name: t for t in tool_list}
+
+    def _bind_llm(*, tool_choice: str | None) -> Any:
+        if tool_choice:
+            return chat_model.bind_tools(tool_list, tool_choice=tool_choice)
+        return chat_model.bind_tools(tool_list)
+
+    llm = (
+        _bind_llm(tool_choice=first_turn_tool_choice)
+        if first_turn_tool_choice
+        else _bind_llm(tool_choice=None)
+    )
+    response = await _astream_accumulate_to_ai_message(llm, messages, config=config)
     messages_to_append: list = []
     while getattr(response, "tool_calls", None):
         messages_to_append.append(_wrap_ai_message(response))
         for tc in response.tool_calls:
             args = tc.get("args") or {}
-            result = tool.invoke(args)
+            name = tc.get("name")
+            selected = tool_by_name.get(name) if name else None
+            if selected is None:
+                known = ", ".join(sorted(tool_by_name)) or "(none)"
+                result = f"Unknown tool {name!r}. Available tools: {known}."
+            else:
+                result = selected.invoke(args)
             messages_to_append.append(
                 ToolMessage(content=str(result), tool_call_id=tc["id"])
             )
-        response = await llm.ainvoke(messages + messages_to_append, **invoke_kw)
+        llm_follow = _bind_llm(tool_choice=None)
+        response = await _astream_accumulate_to_ai_message(
+            llm_follow, messages + messages_to_append, config=config
+        )
     messages_to_append.append(_wrap_ai_message(response))
     return response, messages_to_append
 
@@ -194,9 +286,8 @@ async def _invoke_llm_with_tool_handling(
 async def sms_respond(state: State, config: RunnableConfig) -> dict:
     try:
         get_payment_link_tool = create_get_payment_link_tool(state)
-        llm = (
-            get_bedrock_converse_model(model_id=secret_config.BEDROCK_MODEL_ID_SMS_RESPOND)
-            .bind_tools([get_payment_link_tool])
+        chat_model = get_bedrock_converse_model(
+            model_id=secret_config.BEDROCK_MODEL_ID_SMS_RESPOND
         )
 
         system_content = [
@@ -210,13 +301,15 @@ async def sms_respond(state: State, config: RunnableConfig) -> dict:
             ]
 
         response, messages_to_append = await _invoke_llm_with_tool_handling(
-            llm, messages, get_payment_link_tool, config=config
+            chat_model, messages, get_payment_link_tool, config=config
         )
         return {"messages": messages_to_append}
 
     except Exception as e:
         logger.warning("SMS respond failed, falling back to out_of_scope: %s", e, exc_info=True)
-        fallback = static_messages.out_of_scope.sms
+        fallback = OUT_OF_SCOPE_FALLBACK_SMS_TEMPLATE.format(
+            LINK_TO_WEBAPP=state.get("webapp_link", "")
+        )
         return {
             "messages": [AIMessage(content=[{"type": "text", "text": fallback}], id=str(uuid.uuid4()), additional_kwargs={"timestamp": get_utc_now()})],
         }
@@ -226,9 +319,8 @@ async def sms_respond(state: State, config: RunnableConfig) -> dict:
 async def web_respond(state: State, config: RunnableConfig) -> dict:
     try:
         get_payment_link_tool = create_get_payment_link_tool(state)
-        llm = (
-            get_bedrock_converse_model(model_id=secret_config.BEDROCK_MODEL_ID_WEB_RESPOND)
-            .bind_tools([get_payment_link_tool])
+        chat_model = get_bedrock_converse_model(
+            model_id=secret_config.BEDROCK_MODEL_ID_WEB_RESPOND
         )
 
         system_content = [
@@ -261,20 +353,19 @@ async def web_respond(state: State, config: RunnableConfig) -> dict:
         ]
 
         response, messages_to_append = await _invoke_llm_with_tool_handling(
-            llm, messages, get_payment_link_tool, config=config
+            chat_model, messages, get_payment_link_tool, config=config
         )
         return {"messages": messages_to_append}
 
     except Exception as e:
         logger.warning("Web respond failed, falling back to out_of_scope: %s", e, exc_info=True)
-        fallback = static_messages.out_of_scope.web
         return {
-            "messages": [AIMessage(content=[{"type": "text", "text": fallback}], id=str(uuid.uuid4()), additional_kwargs={"timestamp": get_utc_now()})],
+            "messages": [AIMessage(content=[{"type": "text", "text": OUT_OF_SCOPE_FALLBACK_WEB}], id=str(uuid.uuid4()), additional_kwargs={"timestamp": get_utc_now()})],
         }
 
 def _out_of_scope_fallback_for_channel(channel: Channel) -> str:
-    """Return the out_of_scope static message for the given channel."""
-    return static_messages.out_of_scope.sms if channel == Channel.SMS else static_messages.out_of_scope.web
+    """Return out-of-scope fallback copy (SMS template still contains {LINK_TO_WEBAPP})."""
+    return OUT_OF_SCOPE_FALLBACK_SMS_TEMPLATE if channel == Channel.SMS else OUT_OF_SCOPE_FALLBACK_WEB
 
 
 # async def post_validate(state: State) -> dict:
@@ -362,13 +453,106 @@ async def sms_escalation_request_respond(state: State) -> dict:
     )
     return await _static_respond(state, static_message)
 
-async def sms_out_of_scope_respond(state: State) -> dict:
-    static_message = (
-        static_messages
-        .out_of_scope.sms
-        .format(LINK_TO_WEBAPP=state.get('webapp_link', ''))
-    )
-    return await _static_respond(state, static_message)
+async def sms_out_of_scope_respond(state: State, config: RunnableConfig) -> dict:
+    try:
+        webapp_tool = create_get_webapp_link_tool_sms(state)
+        chat_model = get_bedrock_converse_model(
+            model_id=secret_config.BEDROCK_MODEL_ID_SMS_OUT_OF_SCOPE,
+            temperature=0.8, # For more creative verbiage
+        )
+        system_content = [
+            {"type": "text", "text": prompts.out_of_scope.sms.system},
+            ChatBedrockConverse.create_cache_point(),
+        ]
+        messages = [
+            SystemMessage(content=system_content),
+            *_messages_safe_for_bedrock(state["messages"][-10:]),
+        ]
+        logger.info(
+            "sms_out_of_scope_respond: invoking OOS model with tool=%s webapp_link_set=%s",
+            webapp_tool.name,
+            bool((state.get("webapp_link") or "").strip()),
+        )
+        _response, messages_to_append = await _invoke_llm_with_tool_handling(
+            chat_model,
+            messages,
+            webapp_tool,
+            config=config,
+            first_turn_tool_choice="any",
+        )
+        logger.info(
+            "sms_out_of_scope_respond: appended_turns=%s",
+            len(messages_to_append),
+        )
+        if messages_to_append:
+            last = messages_to_append[-1]
+            if isinstance(last, AIMessage):
+                text = message_content_str(last)
+                logger.info(
+                    "sms_out_of_scope_respond: final_assistant_chars=%s preview=%r",
+                    len(text),
+                    text[:200] if text else "",
+                )
+                link = state.get("webapp_link") or ""
+                if "{LINK_TO_WEBAPP}" in text:
+                    text = text.replace("{LINK_TO_WEBAPP}", link)
+                text = _ensure_sms_body_includes_webapp_link(text, link)
+                if text != message_content_str(last):
+                    logger.info(
+                        "sms_out_of_scope_respond: ensured webapp URL present in SMS body (append or replace)."
+                    )
+                    messages_to_append[-1] = AIMessage(
+                        content=[{"type": "text", "text": text}],
+                        id=last.id,
+                        additional_kwargs=last.additional_kwargs,
+                    )
+        last_msg = messages_to_append[-1] if messages_to_append else None
+        final_text = (
+            message_content_str(last_msg).strip()
+            if isinstance(last_msg, AIMessage)
+            else ""
+        )
+        if not messages_to_append or not final_text:
+            logger.warning(
+                "sms_out_of_scope_respond: empty model output after tool loop; using SMS fallback copy."
+            )
+            static_message = OUT_OF_SCOPE_FALLBACK_SMS_TEMPLATE.format(
+                LINK_TO_WEBAPP=state.get("webapp_link", "")
+            )
+            return await _static_respond(state, static_message)
+        return {"messages": messages_to_append}
+    except Exception as e:
+        logger.warning(
+            "SMS out-of-scope LLM failed, falling back to static message: %s", e, exc_info=True
+        )
+        static_message = OUT_OF_SCOPE_FALLBACK_SMS_TEMPLATE.format(
+            LINK_TO_WEBAPP=state.get("webapp_link", "")
+        )
+        return await _static_respond(state, static_message)
+
+
+async def web_out_of_scope_respond(state: State, config: RunnableConfig) -> dict:
+    try:
+        llm = get_bedrock_converse_model(
+            model_id=secret_config.BEDROCK_MODEL_ID_WEB_OUT_OF_SCOPE,
+            temperature=0.8,    # For more creative verbiage
+        )
+        system_content = [
+            {"type": "text", "text": prompts.out_of_scope.web.system},
+            ChatBedrockConverse.create_cache_point(),
+        ]
+        messages = [
+            SystemMessage(content=system_content),
+            *_messages_safe_for_bedrock(state["messages"][-10:]),
+        ]
+        response = await _astream_accumulate_to_ai_message(llm, messages, config=config)
+        return {"messages": [_wrap_ai_message(response)]}
+    except Exception as e:
+        logger.warning(
+            "Web out-of-scope LLM failed, falling back to static message: %s", e, exc_info=True
+        )
+        return await _static_respond(state, OUT_OF_SCOPE_FALLBACK_WEB)
+
 
 async def sms_message_post_script_respond(state: State) -> dict:
     static_message = (
@@ -399,8 +583,6 @@ async def web_escalation_request_respond(state: State) -> dict:
             )
         )
     return await _static_respond(state, static_message)
-
-web_out_of_scope_respond = partial(_static_respond, static_message=static_messages.out_of_scope.web)
 
 
 # --- Thread summary (for POST /thread/summarize); same input/output structure as other nodes for annotation queue ---
