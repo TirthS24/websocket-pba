@@ -34,6 +34,11 @@ def _messages_safe_for_bedrock(messages: list) -> list:
     message list. The intent router does not need tool messages or assistant turns that only
     contain tool_calls, so we drop those to avoid ValidationException when the last N messages
     contain an AIMessage with tool_calls but not the following ToolMessage(s).
+
+    Converse also requires the conversation (non-system turns) to start with a **user** message.
+    A sliding window ``messages[-N:]`` often begins with an assistant reply; strip leading
+    assistant turns after the filter above. If nothing remains, reuse the last HumanMessage
+    from the window or send a minimal user placeholder (see langchain-aws empty-content fixes).
     """
     result = []
     for msg in messages:
@@ -42,6 +47,13 @@ def _messages_safe_for_bedrock(messages: list) -> list:
         if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
             continue
         result.append(msg)
+    while result and isinstance(result[0], AIMessage):
+        result = result[1:]
+    if not result:
+        for msg in reversed(messages):
+            if isinstance(msg, HumanMessage):
+                return [msg]
+        return [HumanMessage(content=".")]
     return result
 
 
@@ -243,6 +255,9 @@ async def _invoke_llm_with_tool_handling(
 
     Uses astream so graph.astream_events surfaces on_chat_model_stream for SSE/WS.
     """
+    if messages and isinstance(messages[0], SystemMessage):
+        messages = [messages[0], *_messages_safe_for_bedrock(messages[1:])]
+
     if isinstance(tools, Sequence) and not isinstance(tools, (str, bytes)):
         tool_list = list(tools)
     else:
@@ -297,8 +312,8 @@ async def sms_respond(state: State, config: RunnableConfig) -> dict:
 
         messages = [
             SystemMessage(content=system_content),
-            *state['messages'][-10:]
-            ]
+            *_messages_safe_for_bedrock(state["messages"][-10:]),
+        ]
 
         response, messages_to_append = await _invoke_llm_with_tool_handling(
             chat_model, messages, get_payment_link_tool, config=config
@@ -349,7 +364,7 @@ async def web_respond(state: State, config: RunnableConfig) -> dict:
 
         messages = [
             SystemMessage(content=system_content),
-            *state['messages'][-10:]
+            *_messages_safe_for_bedrock(state["messages"][-10:]),
         ]
 
         response, messages_to_append = await _invoke_llm_with_tool_handling(
