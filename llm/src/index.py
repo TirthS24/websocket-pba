@@ -31,7 +31,7 @@ async def lifespan(app: FastAPI) -> None:
     print("Shutting down")
 
 app = FastAPI(
-    title="Patriot Pay Paygent",
+    title="Patriot Pay Patient Billing Agent",
     version="1.0.0",
     lifespan=lifespan
 )

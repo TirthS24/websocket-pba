@@ -10,6 +10,10 @@ from applib.prompts import chat as chat_prompts
 from applib.prompts.templates import JinjaEnvironments
 from applib.state import StateContext, State
 from applib.textcontent import static_messages
+from applib.textcontent.out_of_scope_fallback import (
+    OUT_OF_SCOPE_FALLBACK_SMS_TEMPLATE,
+    OUT_OF_SCOPE_FALLBACK_WEB,
+)
 
 
 from functools import partial
@@ -56,8 +60,12 @@ async def _static_respond(state: State, static_message: str) -> dict:
 escalation_request_static_respond_sms = partial(_static_respond, static_message=static_messages.escalation_request.sms)
 escalation_request_static_respond_web = partial(_static_respond, static_message=static_messages.escalation_request.web)
 
-out_of_scope_static_respond_sms = partial(_static_respond, static_message=static_messages.out_of_scope.sms)
-out_of_scope_static_respond_web = partial(_static_respond, static_message=static_messages.out_of_scope.web)
+async def out_of_scope_static_respond_sms(state: State) -> dict:
+    text = OUT_OF_SCOPE_FALLBACK_SMS_TEMPLATE.format(LINK_TO_WEBAPP=state.get("webapp_link", ""))
+    return await _static_respond(state, text)
+
+
+out_of_scope_static_respond_web = partial(_static_respond, static_message=OUT_OF_SCOPE_FALLBACK_WEB)
 
 message_post_script_static_respond_sms = partial(_static_respond, static_message=static_messages.message_post_script.sms)
 message_post_script_static_respond_web = partial(_static_respond, static_message=static_messages.message_post_script.web)

@@ -1,9 +1,10 @@
 from applib.config import config
 from applib.graph.graph_manager import get_graph
+from applib.graph.nodes import run_thread_summarize
 from applib.llms import get_bedrock_converse_model
 from applib.models.api import ChatRequest, EndEvent, ErrorEvent, EscalationEvent, HumanConversation, SummarizeRequest, ThreadHistoryRequest, TokenEvent, SessionConnectRequest, SmsChatRequest, Channel
 from applib.prompts.templates import JinjaEnvironments
-from applib.helpers import get_utc_now, message_content_str
+from applib.helpers import get_utc_now, message_content_str, message_content_str_stream_chunk
 from applib.prompts import prompts
 from applib.state import State
 from applib.textcontent import static_messages
@@ -12,10 +13,23 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage, AIMessage
 from types import SimpleNamespace
 from typing import AsyncGenerator, Any
-from applib.graph.tracing import traceable, traced_astream_events, traced_ainvoke
+from applib.graph.tracing import (
+    schedule_langgraph_respond_node_for_annotation_queue,
+    traceable,
+    traced_astream_events,
+)
 import hashlib
 import json
 import uuid
+
+# LangGraph node names whose LLM stream chunks are user-facing tokens. Intent routers and
+# other internal LLM steps also emit on_chat_model_stream; they must be excluded from WS/SSE.
+_STREAM_TOKEN_LANGGRAPH_NODES = frozenset({
+    "sms_respond",
+    "web_respond",
+    "sms_out_of_scope_respond",
+    "web_out_of_scope_respond",
+})
 
 router = APIRouter()
 
@@ -69,10 +83,8 @@ def create_state_from_sms_request(request: SmsChatRequest) -> State:
     return state
 
 
-def get_message_post_script_for_channel(channel: Channel, webapp_link: str = "") -> str:
-    """Return the message_post_script static text for the given channel (from static_messages)."""
-    if channel == Channel.WEB:
-        return static_messages.message_post_script.web
+def get_message_post_script_for_sms(webapp_link: str = "") -> str:
+    """Return the SMS message_post_script static text (from static_messages)."""
     text = static_messages.message_post_script.sms
     if "{LINK_TO_WEBAPP}" in text and webapp_link:
         text = text.replace("{LINK_TO_WEBAPP}", webapp_link)
@@ -92,15 +104,20 @@ async def generate_stream(request: ChatRequest) -> AsyncGenerator:
         2. token - streamed response content
         3. end - signals completion"""
 
-    graph_config = {'configurable': {'thread_id': request.thread_id}}
+    graph_config = {"configurable": {"thread_id": request.thread_id}}
     input_state = create_state_from_chat_request(request)
 
     escalation_detected: bool = False
+    web_oos_llm_streamed: bool = False
+    sms_oos_llm_streamed: bool = False
 
     try:
         graph = await get_graph()
 
         async for event in traced_astream_events(graph, input_state, graph_config, version="v2"):
+            schedule_langgraph_respond_node_for_annotation_queue(
+                config.LANGSMITH_ANNOTATION_QUEUE_ID, event
+            )
 
             event_type = event.get('event')
             node_name = event.get('name')
@@ -115,13 +132,17 @@ async def generate_stream(request: ChatRequest) -> AsyncGenerator:
             # Stream tokens from LLM responses - check langgraph_node in metadata
             if event_type == "on_chat_model_stream":
                 # The actual node name is in metadata['langgraph_node'], not in 'name'
-                if langgraph_node in ('sms_respond', 'web_respond'):
+                if langgraph_node in _STREAM_TOKEN_LANGGRAPH_NODES:
                     chunk = event.get('data', {}).get('chunk')
                     if chunk and hasattr(chunk, 'content') and chunk.content:
                         content_items = chunk.content
                         if content_items and len(content_items) > 0:
                             content = content_items[0]
                             if isinstance(content, dict) and content.get('type') == 'text':
+                                if langgraph_node == "web_out_of_scope_respond":
+                                    web_oos_llm_streamed = True
+                                elif langgraph_node == "sms_out_of_scope_respond":
+                                    sms_oos_llm_streamed = True
                                 token = TokenEvent(content=content['text'])
                                 yield format_sse(token.model_dump())
 
@@ -129,11 +150,15 @@ async def generate_stream(request: ChatRequest) -> AsyncGenerator:
 
                 # Stream from static message nodes
                 static_nodes = (
-                    'sms_escalation_request_respond', 'web_escalation_request_respond',
-                    'sms_out_of_scope_respond', 'web_out_of_scope_respond',
-                    'sms_message_post_script_respond', 'web_message_post_script_respond'
+                    "sms_escalation_request_respond",
+                    "web_escalation_request_respond",
+                    "sms_message_post_script_respond",
                 )
-                if node_name in static_nodes:
+                oos_static_fallback = (
+                    (node_name == "web_out_of_scope_respond" and not web_oos_llm_streamed)
+                    or (node_name == "sms_out_of_scope_respond" and not sms_oos_llm_streamed)
+                )
+                if node_name in static_nodes or oos_static_fallback:
                     output = event.get('data', {}).get('output', {})
                     if isinstance(output, dict) and output.get('messages'):
                         messages = output['messages']
@@ -167,47 +192,56 @@ async def generate_stream(request: ChatRequest) -> AsyncGenerator:
 
 
 def _extract_text_from_chat_model_chunk(chunk: Any) -> str:
-    """Extract text from an on_chat_model_stream chunk (AIMessageChunk)."""
-    if not chunk or not getattr(chunk, "content", None):
+    """Extract text from an on_chat_model_stream chunk (AIMessageChunk).
+
+    Uses ``message_content_str_stream_chunk`` (no per-chunk ``strip()``) so spaces at chunk
+    boundaries are preserved when the client concatenates deltas.
+    """
+    if not chunk:
         return ""
-    content = chunk.content
-    if not isinstance(content, list) or not content:
-        return ""
-    first = content[0]
-    if isinstance(first, dict) and first.get("type") == "text":
-        return (first.get("text") or "") or ""
-    return ""
+    return message_content_str_stream_chunk(chunk) or ""
 
 
 def _extract_text_from_chunk(chunk: dict | Any) -> str:
-    """Extract first message text from a stream chunk.
-    Handles content as either a string or a list of blocks (e.g. [{"type": "text", "text": "..."}]).
+    """Extract user-visible assistant text from a LangGraph chain_stream chunk.
+
+    For tool-using nodes (e.g. sms_out_of_scope_respond), ``messages`` may list the tool-call turn
+    first (often no user text). Prefer the last AIMessage with non-empty text.
     """
     if not isinstance(chunk, dict) or not chunk.get("messages"):
         return ""
-    first_msg = chunk["messages"][0]
-    content = getattr(first_msg, "content", None)
-    if content is None:
+    for msg in reversed(chunk["messages"]):
+        if isinstance(msg, AIMessage):
+            t = message_content_str(msg).strip()
+            if t:
+                return t
+    return ""
+
+
+def _assistant_text_from_output_messages(msgs: Any) -> str:
+    """Last non-empty AIMessage text from a node's output ``messages`` list (e.g. on_chain_end)."""
+    if not isinstance(msgs, list) or not msgs:
         return ""
-    if isinstance(content, str):
-        return content.strip() or ""
-    if not isinstance(content, list) or not content:
-        return ""
-    first_block = content[0]
-    if isinstance(first_block, str):
-        return first_block.strip() or ""
-    if isinstance(first_block, dict) and first_block.get("type") == "text":
-        return (first_block.get("text") or "").strip() or ""
+    for msg in reversed(msgs):
+        if isinstance(msg, AIMessage):
+            t = message_content_str(msg).strip()
+            if t:
+                return t
     return ""
 
 
 async def generate_stream_events(request: ChatRequest) -> AsyncGenerator[dict[str, Any], None]:
     """
-    Yield events for WebSocket: token (message content), optional static (post_script only for in_scope),
+    Yield events for WebSocket: token (message content), optional static (SMS in_scope post_script only),
     escalation flag (should_escalate true/false), then end.
 
-    - in_scope: token (AI + guardrail) + static (post_script) + {type: "escalation", should_escalate: false} + end
-    - out_of_scope: token (out_of_scope static message) + {type: "escalation", should_escalate: false} + end (no post_script)
+    LLM ``on_chat_model_stream`` events are only forwarded when ``metadata.langgraph_node`` is a respond
+    node (see ``_STREAM_TOKEN_LANGGRAPH_NODES``), so intent routers and other internal models never leak
+    into token payloads.
+
+    - in_scope SMS: token + static (post_script) + {type: "escalation", should_escalate: false} + end
+    - in_scope web: token + {type: "escalation", should_escalate: false} + end (no static post_script)
+    - out_of_scope: token (streamed out-of-scope LLM reply, or static fallback) + {type: "escalation", should_escalate: false} + end (no post_script)
     - escalation: token (escalation static message) + {type: "escalation", should_escalate: true} + end (no post_script)
     """
     graph_config = {"configurable": {"thread_id": request.thread_id}}
@@ -216,17 +250,30 @@ async def generate_stream_events(request: ChatRequest) -> AsyncGenerator[dict[st
     # Once we see content from post_validate / escalation / out_of_scope, stop forwarding LLM tokens
     # (avoids sending guardrail-internal LLM stream; respond-node tokens are sent before this)
     content_stream_done = False
+    web_oos_chat_streamed: bool = False
+    sms_oos_chat_streamed: bool = False
 
     try:
         graph = await get_graph()
         async for event in traced_astream_events(graph, input_state, graph_config, version="v2"):
+            schedule_langgraph_respond_node_for_annotation_queue(
+                config.LANGSMITH_ANNOTATION_QUEUE_ID, event
+            )
             event_type = event.get("event")
             node_name = event.get("name")
+            metadata = event.get("metadata", {})
 
             if event_type == "on_chat_model_stream" and not content_stream_done:
+                lg = metadata.get("langgraph_node")
+                if lg not in _STREAM_TOKEN_LANGGRAPH_NODES:
+                    continue
                 chunk = event.get("data", {}).get("chunk")
                 text = _extract_text_from_chat_model_chunk(chunk)
                 if text:
+                    if lg == "web_out_of_scope_respond":
+                        web_oos_chat_streamed = True
+                    elif lg == "sms_out_of_scope_respond":
+                        sms_oos_chat_streamed = True
                     yield {"type": "token", "content": text}
                 continue
 
@@ -243,12 +290,14 @@ async def generate_stream_events(request: ChatRequest) -> AsyncGenerator[dict[st
                     yield {"type": "token", "content": text}
             elif node_name in ("web_out_of_scope_respond", "sms_out_of_scope_respond"):
                 response_path = "out_of_scope"
-                if text:
+                if text and (
+                    (node_name == "web_out_of_scope_respond" and not web_oos_chat_streamed)
+                    or (node_name == "sms_out_of_scope_respond" and not sms_oos_chat_streamed)
+                ):
                     yield {"type": "token", "content": text}
 
-        if response_path == "in_scope":
-            static_text = get_message_post_script_for_channel(
-                request.channel,
+        if response_path == "in_scope" and request.channel == Channel.SMS:
+            static_text = get_message_post_script_for_sms(
                 getattr(request, "webapp_link", "") or "",
             )
             yield {"type": "static", "content": static_text}
@@ -319,21 +368,41 @@ async def chat_sms_invoke(request: SmsChatRequest) -> str:
     static_parts: list[str] = []
     # Track which static node ran so we only append post_script for in-scope (no escalation/oos).
     static_from_escalation_or_oos = False
+    sms_oos_stream_chunks = 0
+    sms_oos_chain_end_backup: str = ""
 
     try:
         graph = await get_graph()
         async for event in traced_astream_events(graph, input_state, graph_config, version="v2"):
+            schedule_langgraph_respond_node_for_annotation_queue(
+                config.LANGSMITH_ANNOTATION_QUEUE_ID, event
+            )
             event_type = event.get("event")
             node_name = event.get("name")
             metadata = event.get("metadata", {})
 
+            if event_type == "on_chain_end":
+                lg_node = metadata.get("langgraph_node") or node_name
+                if lg_node == "sms_out_of_scope_respond":
+                    output = event.get("data", {}).get("output") or {}
+                    omsgs = output.get("messages") if isinstance(output, dict) else None
+                    t_end = _assistant_text_from_output_messages(omsgs)
+                    if t_end:
+                        sms_oos_chain_end_backup = t_end
+                continue
+
             if event_type == "on_chat_model_stream":
                 langgraph_node = metadata.get("langgraph_node")
+                chunk = event.get("data", {}).get("chunk")
+                text = _extract_text_from_chat_model_chunk(chunk)
                 if langgraph_node == "sms_respond":
-                    chunk = event.get("data", {}).get("chunk")
-                    text = _extract_text_from_chat_model_chunk(chunk)
                     if text:
                         ai_response_parts.append(text)
+                elif langgraph_node == "sms_out_of_scope_respond":
+                    if text:
+                        ai_response_parts.append(text)
+                        sms_oos_stream_chunks += 1
+                    static_from_escalation_or_oos = True
                 continue
 
             if event_type != "on_chain_stream":
@@ -348,29 +417,41 @@ async def chat_sms_invoke(request: SmsChatRequest) -> str:
                 static_parts.append(text)
                 static_from_escalation_or_oos = True
             elif node_name == "sms_out_of_scope_respond":
-                static_parts.append(text)
+                if sms_oos_stream_chunks == 0:
+                    static_parts.append(text)
                 static_from_escalation_or_oos = True
             elif node_name == "sms_message_post_script_respond":
                 static_parts.append(text)
+
+        if (
+            static_from_escalation_or_oos
+            and sms_oos_stream_chunks == 0
+            and sms_oos_chain_end_backup
+            and not ai_response_parts
+            and not static_parts
+        ):
+            ai_response_parts.append(sms_oos_chain_end_backup)
 
         ai_response = "".join(ai_response_parts).strip() if ai_response_parts else ""
         # In-scope: we have AI content and did not run escalation/oos. Graph does not run
         # sms_message_post_script_respond for in-scope, so append post_script here (not in state).
         # In order to append static post_script message in the single API response.
         if ai_response and not static_from_escalation_or_oos:
-            post_script = get_message_post_script_for_channel(
-                Channel.SMS, request.webapp_link or ""
-            )
+            post_script = get_message_post_script_for_sms(request.webapp_link or "")
             return f"{ai_response}\n\n\n\n{post_script}"
         all_parts = [ai_response, *static_parts]
-        return "\n\n".join(p for p in all_parts if p)
+        out = "\n\n".join(p for p in all_parts if p)
+        return out
     except Exception:
         raise
 
 
 async def summarize_thread(thread_id: str, human_messages: list[HumanConversation] | None = None) -> str:
-    """Generate thread summary from message history and optional patient–operator messages."""
-    llm = get_bedrock_converse_model(model_id=config.BEDROCK_MODEL_ID_THREAD_SUMMARIZE)
+    """Generate thread summary from message history and optional patient–operator messages.
+
+    Does not attach annotation-queue callbacks so summarization stays out of the client review queue;
+    LangSmith tracing still applies when LANGSMITH_TRACING is enabled.
+    """
     jinja_env = JinjaEnvironments.thread
     template = jinja_env.get_template("chat_history.jinja")
     message_history_with_ids = await get_message_history(thread_id)
@@ -389,9 +470,7 @@ async def summarize_thread(thread_id: str, human_messages: list[HumanConversatio
         HumanMessage(rendered_conversation),
     ]
 
-    response = await traced_ainvoke(llm, messages)
-    # Bedrock can return content as list of blocks (reasoning_content + text); return plain text only.
-    return message_content_str(response)
+    return await run_thread_summarize(messages, config={})
 
 @router.post("/thread/connect", response_class=JSONResponse)
 async def session_connect(request: SessionConnectRequest) -> dict:
