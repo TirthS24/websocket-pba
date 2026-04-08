@@ -449,8 +449,8 @@ async def chat_sms_invoke(request: SmsChatRequest) -> str:
 async def summarize_thread(thread_id: str, human_messages: list[HumanConversation] | None = None) -> str:
     """Generate thread summary from message history and optional patient–operator messages.
 
-    Does not attach annotation-queue callbacks so summarization stays out of the client review queue;
-    LangSmith tracing still applies when LANGSMITH_TRACING is enabled.
+    When ``LANGSMITH_ANNOTATION_QUEUE_ID`` is set, the ``summarize`` LangGraph node run is enqueued
+    for human review (see ``run_thread_summarize``). LangSmith tracing still applies when enabled.
     """
     jinja_env = JinjaEnvironments.thread
     template = jinja_env.get_template("chat_history.jinja")
