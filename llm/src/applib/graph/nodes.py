@@ -1,4 +1,4 @@
-from applib.code_guidance import add_guidance_to_claim_adjustments
+from applib.code_guidance import add_guidance_to_claim_adjustments, apply_no_edi_code_guidance_fallback
 from applib.config import config as secret_config
 from applib.graph.structured_outputs import SmsIntentClassification, WebIntentClassification
 from applib.graph.guardrails import get_guardrail_graph, GuardrailState
@@ -351,6 +351,7 @@ async def web_respond(state: State, config: RunnableConfig) -> dict:
 
             for claim in state['invoice'].claims:
                 add_guidance_to_claim_adjustments(claim)
+                apply_no_edi_code_guidance_fallback(claim)
 
             template = JinjaEnvironments.invoice_xml.get_template('invoice.jinja')
             invoice_rendered = template.render(
