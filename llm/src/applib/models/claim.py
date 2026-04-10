@@ -1,4 +1,4 @@
-from .code import CodeGuidance
+from .code import CodeGuidance, MedicalCodeGuidance
 from applib.helpers import redact_string
 from pydantic import BaseModel, AfterValidator
 from typing import Annotated, List, Literal, Optional
@@ -60,6 +60,8 @@ class Service(BaseModel):
     service_allowed_units: int
     service_billed_units: int
     adjustments: List[Adjustment]
+    medical_code_guidance: Optional[MedicalCodeGuidance] = None
+    modifier_guidance: Optional[MedicalCodeGuidance] = None
 
     @property
     def insurance_adjustments(self) -> List[Adjustment]:
@@ -99,6 +101,15 @@ class Claim835Data(BaseModel):
         return any(map(lambda x: x.has_adjustments, self.services))
 
 
+class NoEdiCodeGuidanceFallback(BaseModel):
+    """Generic group-level code guidance injected when a claim has no 835 (edi_mappings) data."""
+
+    scenario: Literal["insurance_and_network", "insurance_only", "network_only"]
+    context_note: str
+    insurance_related_guidance: Optional[str] = None
+    network_discount_related_guidance: Optional[str] = None
+
+
 # == ClaimDetails == #
 # Financial metadata for individual services within an internal Claim
 class ClaimDetails(BaseModel):
@@ -129,6 +140,7 @@ class Claim(BaseModel):
     claim_details: Optional[List[ClaimDetails]] = []
     adjustments: Optional[List[Adjustment]] = []
     payments: Optional[List[Payment]] = []
+    no_edi_code_guidance_fallback: Optional[NoEdiCodeGuidanceFallback] = None
 
     @property
     def has_service_level_adjustments(self) -> bool:
