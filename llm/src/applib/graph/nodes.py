@@ -1,4 +1,4 @@
-from applib.code_guidance import add_guidance_to_claim_adjustments
+from applib.code_guidance import add_guidance_to_claim_adjustments, apply_no_edi_code_guidance_fallback
 from applib.config import config as secret_config
 from applib.graph.structured_outputs import SmsIntentClassification, WebIntentClassification
 from applib.graph.guardrails import get_guardrail_graph, GuardrailState
@@ -12,6 +12,10 @@ from applib.textcontent import static_messages, structured_outputs
 from applib.textcontent.out_of_scope_fallback import (
     OUT_OF_SCOPE_FALLBACK_SMS_TEMPLATE,
     OUT_OF_SCOPE_FALLBACK_WEB,
+)
+from applib.graph.tracing import (
+    schedule_langgraph_respond_node_for_annotation_queue,
+    traced_astream_events,
 )
 from applib.types import Channel, SmsIntent, WebIntent
 from langchain_aws import ChatBedrockConverse
@@ -347,6 +351,7 @@ async def web_respond(state: State, config: RunnableConfig) -> dict:
 
             for claim in state['invoice'].claims:
                 add_guidance_to_claim_adjustments(claim)
+                apply_no_edi_code_guidance_fallback(claim)
 
             template = JinjaEnvironments.invoice_xml.get_template('invoice.jinja')
             invoice_rendered = template.render(
@@ -634,11 +639,31 @@ def get_thread_summarize_graph():
 
 
 async def run_thread_summarize(messages: list, config: RunnableConfig) -> str:
-    """Run thread-summarize graph. Caller may pass empty config; POST /thread/summarize does not use the annotation queue."""
+    """Run thread-summarize graph.
+
+    When ``LANGSMITH_ANNOTATION_QUEUE_ID`` is set, uses ``traced_astream_events`` and
+    ``schedule_langgraph_respond_node_for_annotation_queue`` on ``on_chain_end`` for the
+    ``summarize`` LangGraph node (parent run), same pattern as ``web_respond``—not the
+    inner chat-model run. Otherwise uses ``ainvoke`` only.
+    """
     graph = get_thread_summarize_graph()
     state = {"messages": messages}
-    result = await graph.ainvoke(state, config=config)
-    return result.get("summary", "")
+    queue_id = (getattr(secret_config, "LANGSMITH_ANNOTATION_QUEUE_ID", None) or "").strip()
+    if not queue_id:
+        result = await graph.ainvoke(state, config=config)
+        return result.get("summary", "")
+
+    graph_config = config if config is not None else {}
+    summary_out = ""
+    async for event in traced_astream_events(graph, state, graph_config, version="v2"):
+        schedule_langgraph_respond_node_for_annotation_queue(queue_id, event)
+        if event.get("event") != "on_chain_end":
+            continue
+        output = event.get("data", {}).get("output") or {}
+        if isinstance(output, dict) and "summary" in output:
+            summary_out = output.get("summary") or ""
+
+    return summary_out
 
 
 def get_graph_builder() -> StateGraph:

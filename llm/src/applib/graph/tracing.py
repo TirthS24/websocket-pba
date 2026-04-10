@@ -7,13 +7,13 @@ Optional: LANGSMITH_PROJECT, LANGSMITH_WORKSPACE_ID.
 Future evals: When adding datasets, pass run_tree or config to LangSmith client
 (e.g. dataset run_id in config) without changing this module's API.
 
-Annotation queue (chat respond nodes):
+Annotation queue (chat respond nodes + thread summarize):
   For streaming chat (SSE / WebSocket / SMS), runs are added from astream_events v2
   ``on_chain_end`` for LangGraph nodes ``web_respond``, ``sms_respond``,
-  ``web_out_of_scope_respond``, and ``sms_out_of_scope_respond`` only
-  (see schedule_langgraph_respond_node_for_annotation_queue). That queues the graph
-  node run so reviewers see state-shaped input/output, not RunnableSequence children.
-  Summarization and other LLM steps are not enqueued from the API layer.
+  ``web_out_of_scope_respond``, ``sms_out_of_scope_respond``, and for thread summary
+  the ``summarize`` node (see schedule_langgraph_respond_node_for_annotation_queue).
+  That queues the graph node run so reviewers see state-shaped input/output, not inner
+  LLM / RunnableSequence children.
 
   AsyncLLMAnnotationCallbackHandler (on_llm_end) remains available for other call sites
   that pass it via config; it is not attached to the main chat graph config in routes.
@@ -196,8 +196,8 @@ def schedule_langgraph_respond_node_for_annotation_queue(queue_id: str, event: d
     """Enqueue the LangGraph *respond* node run for human review (non-blocking).
 
     Uses astream_events v2 ``on_chain_end`` so the queued run is the graph node
-    (``web_respond``, ``sms_respond``, ``web_out_of_scope_respond``, ``sms_out_of_scope_respond``)
-    with state-shaped input/output, not inner RunnableSequence / LLM children. Does not await the
+    (``web_respond``, ``sms_respond``, ``web_out_of_scope_respond``, ``sms_out_of_scope_respond``,
+    ``summarize``) with state-shaped input/output, not inner RunnableSequence / LLM children. Does not await the
     LangSmith API so streaming latency is unchanged.
 
     Call once per event inside the stream loop; no-ops unless the event is a respond node end.
@@ -212,6 +212,8 @@ def schedule_langgraph_respond_node_for_annotation_queue(queue_id: str, event: d
         "sms_respond",
         "web_out_of_scope_respond",
         "sms_out_of_scope_respond",
+        "summarize",
+        "",
     )
     if langgraph_node not in _annotation_nodes and name not in _annotation_nodes:
         return

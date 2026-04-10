@@ -55,6 +55,31 @@
 {% if service.service_code %}
     <code>{{ service.service_code }}</code>
 {% endif %}
+{% if service.medical_code_guidance %}
+{% if service.medical_code_guidance.plain_english_meaning %}
+    <service_plain_english>{{ service.medical_code_guidance.plain_english_meaning }}</service_plain_english>
+{% endif %}
+{% if service.medical_code_guidance.patient_friendly_explanation %}
+    <service_explanation>{{ service.medical_code_guidance.patient_friendly_explanation }}</service_explanation>
+{% endif %}
+{% if service.medical_code_guidance.example_situation %}
+    <service_example>{{ service.medical_code_guidance.example_situation }}</service_example>
+{% endif %}
+{% endif %}
+{% if service.modifier %}
+    <modifier>{{ service.modifier }}</modifier>
+{% endif %}
+{% if service.modifier_guidance %}
+{% if service.modifier_guidance.plain_english_meaning %}
+    <modifier_plain_english>{{ service.modifier_guidance.plain_english_meaning }}</modifier_plain_english>
+{% endif %}
+{% if service.modifier_guidance.patient_friendly_explanation %}
+    <modifier_explanation>{{ service.modifier_guidance.patient_friendly_explanation }}</modifier_explanation>
+{% endif %}
+{% if service.modifier_guidance.example_situation %}
+    <modifier_example>{{ service.modifier_guidance.example_situation }}</modifier_example>
+{% endif %}
+{% endif %}
 {% if service.service_charge_amount %}
     <charge>${{ "%0.2f" | format(service.service_charge_amount | float) }}</charge>
 {% endif %}
@@ -167,6 +192,17 @@
     {{- render_claim_detail(claim_detail) | indent(8, first=true) }}
 {%- endfor %}
     </service_details>
+{% endif %}
+{% if claim.no_edi_code_guidance_fallback %}
+    <no_edi_code_guidance_fallback scenario="{{ claim.no_edi_code_guidance_fallback.scenario }}">
+        <context_note>{{ claim.no_edi_code_guidance_fallback.context_note }}</context_note>
+{% if claim.no_edi_code_guidance_fallback.insurance_related_guidance %}
+        <insurance_related_guidance>{{ claim.no_edi_code_guidance_fallback.insurance_related_guidance }}</insurance_related_guidance>
+{% endif %}
+{% if claim.no_edi_code_guidance_fallback.network_discount_related_guidance %}
+        <network_discount_related_guidance>{{ claim.no_edi_code_guidance_fallback.network_discount_related_guidance }}</network_discount_related_guidance>
+{% endif %}
+    </no_edi_code_guidance_fallback>
 {% endif %}
 {%- if claim.adjustments and not claim.has_service_level_adjustments %}
     <adjustments>

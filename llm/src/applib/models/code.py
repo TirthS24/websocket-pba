@@ -11,3 +11,11 @@ class CodeGuidance(BaseModel):
 
     def __bool__(self) -> bool:
         return bool(self.patient_action)
+
+class MedicalCodeGuidance(BaseModel):
+    plain_english_meaning: Optional[str] = None
+    patient_friendly_explanation: Optional[str] = None
+    example_situation: Optional[str] = None
+
+    def __bool__(self) -> bool:
+        return bool(self.plain_english_meaning)
